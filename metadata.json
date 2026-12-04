@@ -1,0 +1,6 @@
+{
+  "name": "Воксельный Край — 3D-песочница",
+  "description": "Играбельная 3D-песочница в стиле Minecraft на Three.js с чанковой генерацией мира, строительством, физикой от первого лица, сохранением в localStorage и экспортом автономного HTML-файла.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
