@@ -189,6 +189,42 @@ export class VoxelAudio {
     noise.stop(now + 0.25);
   }
 
+  public playMobHit(kind: 'sheep' | 'pig' | 'slime'): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    osc.type = kind === 'slime' ? 'sine' : 'triangle';
+    const startFreq = (kind === 'slime' ? 240 : kind === 'pig' ? 390 : 310) * this.jitter();
+    const endFreq = kind === 'slime' ? 120 : startFreq * 0.58;
+    osc.frequency.setValueAtTime(startFreq, now);
+    osc.frequency.exponentialRampToValueAtTime(endFreq, now + 0.11);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.14, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.13);
+  }
+
+  public playMobPop(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(280 * this.jitter(), now);
+    osc.frequency.exponentialRampToValueAtTime(620 * this.jitter(), now + 0.09);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.13, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.12);
+  }
+
   public dispose(): void {
     if (this.ctx) {
       void this.ctx.close().catch(() => {});

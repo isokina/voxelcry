@@ -4,6 +4,17 @@ import { ATLAS_GRID, BLOCK_DEFS, BlockId, HOTBAR_BLOCKS } from './blocks';
 import { buildChunkGeometry } from './chunkMesher';
 import { createVoxelTextureAtlas, type VoxelTextureBundle } from './textures';
 import { VoxelAudio } from './audio';
+import { MobMeshFactory, type MobMeshHandle } from './mobMeshes';
+import {
+  applyHitToMob,
+  MOB_SPECS,
+  raycastMobs,
+  spawnInitialMobs,
+  stepMobs,
+  trySpawnAmbientMob,
+  type MobHit,
+  type MobState,
+} from './mobs';
 import {
   createInitialPlayerState,
   doesBlockOverlapPlayer,
@@ -117,6 +128,12 @@ export class VoxelEngine {
   private readonly chunkMeshes = new Map<string, ChunkMeshEntry>();
   private readonly dirtyChunks = new Set<string>();
   private readonly chunkGroup = new THREE.Group();
+  private readonly mobFactory: MobMeshFactory;
+  private readonly mobGroup = new THREE.Group();
+  private readonly mobHandles = new Map<number, MobMeshHandle>();
+  private mobs: MobState[] = [];
+  private currentMobHit: MobHit | null = null;
+  private mobSpawnTimer = 2.5;
 
   private player: PlayerState;
   private phase: GamePhase = 'title';
@@ -242,6 +259,8 @@ export class VoxelEngine {
     });
 
     this.scene.add(this.chunkGroup);
+    this.mobFactory = new MobMeshFactory(this.isSoftwareGl);
+    this.scene.add(this.mobGroup);
 
     // Drifting 3D voxel cloud bank
     this.cloudMesh = this.createVoxelClouds();
@@ -315,6 +334,7 @@ export class VoxelEngine {
     const spawn = this.world.findSafeSpawn(0, 0);
     this.player = createInitialPlayerState(spawn.x, spawn.y, spawn.z, spawn.yaw);
     this.ensureChunksAround(this.player.x, this.player.z, true);
+    this.respawnMobs(8, -10);
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
@@ -563,9 +583,42 @@ export class VoxelEngine {
     if (lz === CHUNK_SIZE - 1) this.dirtyChunks.add(chunkKey(cx, cz + 1));
   }
 
-  private spawnBlockParticles(wx: number, wy: number, wz: number, blockId: BlockId, count = 12): void {
-    const def = BLOCK_DEFS[blockId] ?? BLOCK_DEFS[BlockId.DIRT];
-    _color.setHex(def.particleColor);
+  private clearMobs(): void {
+    for (const handle of this.mobHandles.values()) {
+      this.mobGroup.remove(handle.group);
+      this.mobFactory.disposeHandle(handle);
+    }
+    this.mobHandles.clear();
+    this.mobs = [];
+    this.currentMobHit = null;
+  }
+
+  private addMobMesh(mob: MobState): void {
+    const handle = this.mobFactory.create(mob.kind);
+    this.mobFactory.sync(handle, mob, performance.now() * 0.001);
+    this.mobGroup.add(handle.group);
+    this.mobHandles.set(mob.id, handle);
+  }
+
+  private removeMobMesh(mobId: number): void {
+    const handle = this.mobHandles.get(mobId);
+    if (!handle) return;
+    this.mobGroup.remove(handle.group);
+    this.mobFactory.disposeHandle(handle);
+    this.mobHandles.delete(mobId);
+  }
+
+  private respawnMobs(focusX: number, focusZ: number): void {
+    this.clearMobs();
+    this.mobs = spawnInitialMobs(this.world, this.player.x, this.player.z, focusX, focusZ);
+    for (const mob of this.mobs) {
+      this.addMobMesh(mob);
+    }
+    this.mobSpawnTimer = 3.0;
+  }
+
+  private spawnColorParticles(wx: number, wy: number, wz: number, colorHex: number, count = 12): void {
+    _color.setHex(colorHex);
     let spawned = 0;
 
     for (let i = 0; i < DEBRIS_POOL_SIZE && spawned < count; i++) {
@@ -590,6 +643,11 @@ export class VoxelEngine {
     if (this.debrisMesh.instanceColor) {
       this.debrisMesh.instanceColor.needsUpdate = true;
     }
+  }
+
+  private spawnBlockParticles(wx: number, wy: number, wz: number, blockId: BlockId, count = 12): void {
+    const def = BLOCK_DEFS[blockId] ?? BLOCK_DEFS[BlockId.DIRT];
+    this.spawnColorParticles(wx, wy, wz, def.particleColor, count);
   }
 
   private updateParticles(dt: number): void {
@@ -629,6 +687,29 @@ export class VoxelEngine {
   }
 
   private performBreakBlock(): void {
+    if (this.currentMobHit) {
+      const mob = this.currentMobHit.mob;
+      const spec = MOB_SPECS[mob.kind];
+      _lookDir.set(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
+      const { defeated } = applyHitToMob(mob, _lookDir.x, _lookDir.z);
+      this.spawnColorParticles(mob.x - 0.5, mob.y + 0.3, mob.z - 0.5, spec.particleColor, defeated ? 16 : 7);
+      this.swingProgress = 1.0;
+      this.trauma = Math.min(1, this.trauma + 0.14);
+      this.hitstopTimer = 0.028;
+
+      if (defeated) {
+        this.audio.playMobPop();
+        this.removeMobMesh(mob.id);
+        this.mobs = this.mobs.filter((m) => m.id !== mob.id);
+        this.currentMobHit = null;
+        this.callbacks.onToast(`${spec.name} побеждён`);
+      } else {
+        this.audio.playMobHit(mob.kind);
+      }
+      this.emitHud();
+      return;
+    }
+
     if (!this.currentHit) return;
     const { x, y, z, block } = this.currentHit;
     if (y <= 0 || !BLOCK_DEFS[block]?.breakable) return;
@@ -809,6 +890,7 @@ export class VoxelEngine {
       this.selectedSlot = loaded.player.selectedSlot;
       this.updateHeldBlockVisual();
       this.ensureChunksAround(this.player.x, this.player.z, true);
+      this.respawnMobs(this.player.x, this.player.z);
 
       this.callbacks.onToast(`Мир загружен (${this.world.modifiedBlockCount} изм.)`);
       this.emitHud();
@@ -832,6 +914,7 @@ export class VoxelEngine {
     const spawn = this.world.findSafeSpawn(0, 0);
     this.player = createInitialPlayerState(spawn.x, spawn.y, spawn.z, spawn.yaw);
     this.ensureChunksAround(this.player.x, this.player.z, true);
+    this.respawnMobs(8, -10);
     this.callbacks.onToast('Мир пересоздан');
     this.emitHud();
   }
@@ -845,6 +928,15 @@ export class VoxelEngine {
   }
 
   private emitHud(): void {
+    let targetLabel: string | null = null;
+    if (this.currentMobHit) {
+      const m = this.currentMobHit.mob;
+      const spec = MOB_SPECS[m.kind];
+      targetLabel = m.hp < m.maxHp ? `${spec.name} (${m.hp}/${m.maxHp})` : spec.name;
+    } else if (this.currentHit) {
+      targetLabel = BLOCK_DEFS[this.currentHit.block]?.name ?? null;
+    }
+
     this.callbacks.onHudUpdate({
       fps: Math.round(this.measuredFps),
       x: Math.round(this.player.x),
@@ -856,7 +948,7 @@ export class VoxelEngine {
       isSprinting: this.player.isSprinting,
       modifiedBlocks: this.world.modifiedBlockCount,
       loadedChunks: this.chunkMeshes.size,
-      targetBlockName: this.currentHit ? BLOCK_DEFS[this.currentHit.block]?.name ?? null : null,
+      targetBlockName: targetLabel,
       hasSavedWorld: this.hasSavedWorld(),
     });
   }
@@ -1072,6 +1164,12 @@ export class VoxelEngine {
       this.camera.position.set(camX, camY, camZ);
       // Look gently toward the horizon so upper 35-40% is calm daylight sky behind the title lockup
       this.camera.lookAt(focusX, 18.8, focusZ);
+      stepMobs(this.mobs, this.world, this.player.x, this.player.y, this.player.z, dt, false);
+      const timeSec = now * 0.001;
+      for (const mob of this.mobs) {
+        const handle = this.mobHandles.get(mob.id);
+        if (handle) this.mobFactory.sync(handle, mob, timeSec);
+      }
     } else if (this.phase === 'playing') {
       // Optional keyboard look fallback (Arrow keys) for effortless testing without pointer lock
       const lookSpeed = 1.9;
@@ -1108,6 +1206,34 @@ export class VoxelEngine {
       // Stream chunks seamlessly as player explores
       this.ensureChunksAround(this.player.x, this.player.z, false);
       this.flushDirtyChunks(3);
+
+      // Update mobs, handle despawns, playful slime bumps, and ambient respawns
+      const mobRes = stepMobs(this.mobs, this.world, this.player.x, this.player.y, this.player.z, dt, true);
+      for (const id of mobRes.despawnedIds) {
+        this.removeMobMesh(id);
+      }
+      if (mobRes.bumped) {
+        this.player.vx += mobRes.playerBumpX;
+        this.player.vz += mobRes.playerBumpZ;
+        this.player.vy = Math.max(this.player.vy, mobRes.playerBumpY);
+        this.player.onGround = false;
+        this.trauma = Math.min(1, this.trauma + 0.16);
+        this.audio.playMobHit('slime');
+      }
+      this.mobSpawnTimer -= dt;
+      if (this.mobSpawnTimer <= 0) {
+        this.mobSpawnTimer = 3.5;
+        const spawned = trySpawnAmbientMob(this.world, this.mobs, this.player.x, this.player.z);
+        if (spawned) {
+          this.mobs.push(spawned);
+          this.addMobMesh(spawned);
+        }
+      }
+      const timeSec = now * 0.001;
+      for (const mob of this.mobs) {
+        const handle = this.mobHandles.get(mob.id);
+        if (handle) this.mobFactory.sync(handle, mob, timeSec);
+      }
 
       // Update camera with smooth sprint FOV & micro recoil shake
       const targetFov = this.player.isSprinting ? 79 : this.player.inWater ? 66 : 72;
@@ -1150,15 +1276,31 @@ export class VoxelEngine {
         6.5,
       );
 
-      if (this.currentHit) {
-        this.highlightBox.visible = true;
-        this.highlightBox.position.set(
-          this.currentHit.x + 0.5,
-          this.currentHit.y + 0.5,
-          this.currentHit.z + 0.5,
-        );
-      } else {
+      const mobHit = raycastMobs(
+        this.mobs,
+        this.camera.position.x,
+        this.camera.position.y,
+        this.camera.position.z,
+        _lookDir.x,
+        _lookDir.y,
+        _lookDir.z,
+        5.5,
+      );
+      if (mobHit && (!this.currentHit || mobHit.distance < this.currentHit.distance)) {
+        this.currentMobHit = mobHit;
         this.highlightBox.visible = false;
+      } else {
+        this.currentMobHit = null;
+        if (this.currentHit) {
+          this.highlightBox.visible = true;
+          this.highlightBox.position.set(
+            this.currentHit.x + 0.5,
+            this.currentHit.y + 0.5,
+            this.currentHit.z + 0.5,
+          );
+        } else {
+          this.highlightBox.visible = false;
+        }
       }
 
       // Repeat mine / place when mouse button held
@@ -1231,6 +1373,8 @@ export class VoxelEngine {
     }
     this.chunkMeshes.clear();
 
+    this.clearMobs();
+    this.mobFactory.dispose();
     this.opaqueMaterial.dispose();
     this.waterMaterial.dispose();
     this.textureBundle.dispose();

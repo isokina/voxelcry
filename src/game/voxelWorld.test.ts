@@ -11,6 +11,14 @@ import {
   stepPlayerPhysics,
   type PlayerInput,
 } from './voxelPhysics';
+import {
+  applyHitToMob,
+  createMobState,
+  MAX_ACTIVE_MOBS,
+  raycastMobs,
+  spawnInitialMobs,
+  stepMobs,
+} from './mobs';
 
 const IDLE_INPUT: PlayerInput = {
   forward: false,
@@ -133,4 +141,33 @@ test('world edits serialize and deserialize cleanly for localStorage persistence
   assert.equal(worldB.modifiedBlockCount, 2);
   assert.equal(worldB.getBlock(bx, by, bz), BlockId.PLANKS);
   assert.equal(worldB.getBlock(bx, by + 1, bz), BlockId.BRICK);
+});
+
+test('mobs spawn safely on terrain, land with gravity, respond to hits and raycast', () => {
+  const world = new VoxelWorld(1337);
+  const spawn = world.findSafeSpawn(0, 0);
+  const mobs = spawnInitialMobs(world, spawn.x, spawn.z, 8, -10, 4242);
+
+  assert.ok(mobs.length >= 6 && mobs.length <= MAX_ACTIVE_MOBS, `unexpected mob count: ${mobs.length}`);
+  for (const mob of mobs) {
+    assert.ok(mob.y > WATER_LEVEL, `mob spawned at or below water level: ${mob.y}`);
+    assert.equal(isBlockSolid(world.getBlock(Math.floor(mob.x), Math.floor(mob.y - 0.1), Math.floor(mob.z))), true);
+  }
+
+  // Physics drop & landing
+  const sheep = createMobState('sheep', spawn.x, spawn.y + 1.5, spawn.z, 0);
+  for (let i = 0; i < 45; i++) {
+    stepMobs([sheep], world, spawn.x + 10, spawn.y, spawn.z, 0.025, true);
+  }
+  assert.equal(sheep.onGround, true, 'sheep should land on terrain');
+
+  // Raycast hits mob
+  const hit = raycastMobs([sheep], sheep.x, sheep.y + 0.6, sheep.z + 3, 0, 0, -1, 5.5);
+  assert.ok(hit !== null && hit.mob.id === sheep.id, 'expected raycastMobs to hit sheep');
+
+  // Knockback & defeat after 3 hits
+  assert.equal(applyHitToMob(sheep, 0, -1).defeated, false);
+  assert.ok(sheep.hp === 2 && sheep.fleeTimer > 0 && sheep.vz < 0);
+  assert.equal(applyHitToMob(sheep, 0, -1).defeated, false);
+  assert.equal(applyHitToMob(sheep, 0, -1).defeated, true);
 });
